@@ -1,0 +1,9 @@
+{
+ "data": "weather",
+ "H": 96,
+ "arm": "rlinear",
+ "seed": 0,
+ "mse": 0.16337,
+ "mae": 0.24832,
+ "minutes": 0.07
+}
