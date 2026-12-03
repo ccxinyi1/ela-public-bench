@@ -1,0 +1,6 @@
+﻿data/
+*.log
+*.err
+ckpt_tmp_*
+res_smoke_*
+__pycache__/

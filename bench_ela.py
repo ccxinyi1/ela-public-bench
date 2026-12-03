@@ -10,7 +10,10 @@ import numpy as np
 DATA=os.environ['DATA']; H=int(os.environ['H']); ARM=os.environ['ARM']; SEED=int(os.environ.get('SEED','0'))
 ELA_FREEZE=os.environ.get('ELA_FREEZE')=='1'
 ELA_GATE=os.environ.get('ELA_GATE')=='1'
-SEQ=96; D=512; EL=2; LR=1e-3; BS=256; EPMAX=100; PAT=10; ALPHA=float(os.environ.get('ELA_ALPHA','1.0'))
+ELA_TIED=os.environ.get('ELA_TIED')=='1'  # 通道共享锚: W(S,C,H)每通道独立线性映射, 闭式解规模与C无关
+ELA_EVERY=int(os.environ.get('ELA_EVERY','1'))  # 每N个epoch重解一次(ECL大矩阵省时)
+SMOKE=os.environ.get('SMOKE')=='1'  # CPU冒烟: 400窗2epoch
+SEQ=96; D=512; EL=2; LR=1e-3; BS=int(os.environ.get('BS','256')); EPMAX=100; PAT=10; ALPHA=float(os.environ.get('ELA_ALPHA','1.0'))
 np.random.seed(SEED); t0=time.time()
 
 # ---------- 数据 (Autoformer正典切分) ----------
@@ -25,32 +28,38 @@ else:
 b1=[0, num_train-SEQ, num_train+num_val-SEQ]
 b2=[num_train, num_train+num_val, num_train+num_val+num_test]
 C=raw.shape[1]
-def windows(r1,r2):
+def windows(r1,r2,cap=0):
     idx=np.arange(r1, r2-SEQ-H+1)
+    if cap: idx=idx[:cap]
     X=np.stack([raw[i:i+SEQ] for i in idx])
     Y=np.stack([raw[i+SEQ:i+SEQ+H] for i in idx])
     return X,Y
 gmu_d=raw[:num_train].mean(axis=0); gsd_d=raw[:num_train].std(axis=0)+1e-8
 def gz(A): return ((A-gmu_d)/gsd_d).astype(np.float32)
-Xtr,Ytr=windows(b1[0],b2[0]); Xva,Yva=windows(b1[1],b2[1]); Xte,Yte=windows(b1[2],b2[2])
-Xntr,Yntr=gz(Xtr),gz(Ytr); Xnva,Ynva=gz(Xva),gz(Yva); Xnte,Ynte=gz(Xte),gz(Yte)
-print(f'{DATA} C={C} train/val/test={len(Xtr)}/{len(Xva)}/{len(Xte)} H={H} ARM={ARM} seed={SEED}',flush=True)
+CAPT=400 if SMOKE else 0; CAPV=200 if SMOKE else 0
+if SMOKE: EPMAX=2; PAT=10**9
+print(f'{DATA} C={C} H={H} ARM={ARM} seed={SEED} BS={BS}{" SMOKE" if SMOKE else ""}{" TIED" if ELA_TIED else ""}',flush=True)
+if ARM=='rlinear' and not SMOKE and SEQ*C>12000: raise SystemExit(f'rlinear Gram {SEQ*C}^2 不可解 — 大C用ELA_TIED臂')
 
 # ---------- RLinear参照臂: 纯闭式线性 ----------
 if ARM=='rlinear':
-    F=Xntr.reshape(len(Xntr),-1).astype(np.float64); T=Yntr.reshape(len(Yntr),-1).astype(np.float64)
+    Xt,Yt=windows(b1[0],b2[0],CAPT); Xe,Ye=windows(b1[2],b2[2],CAPV)
+    F=gz(Xt).reshape(len(Xt),-1).astype(np.float64); T=gz(Yt).reshape(len(Yt),-1).astype(np.float64)
+    del Xt,Yt
     Fm=F.mean(0); Tm=T.mean(0); Fc=F-Fm; Tc=T-Tm
     Wt=np.linalg.solve(Fc.T@Fc+ALPHA*np.eye(Fc.shape[1]), Fc.T@Tc)
-    pr=((Xnte.reshape(len(Xnte),-1).astype(np.float64)-Fm)@Wt+Tm).reshape(len(Xnte),H,C).astype(np.float32)
-    mse=float(((pr-Ynte)**2).mean()); mae=float(np.abs(pr-Ynte).mean())
+    Yne=gz(Ye)
+    pr=((gz(Xe).reshape(len(Xe),-1).astype(np.float64)-Fm)@Wt+Tm).reshape(len(Xe),H,C).astype(np.float32)
+    mse=float(((pr-Yne)**2).mean()); mae=float(np.abs(pr-Yne).mean())
     res=dict(data=DATA,H=H,arm=ARM,seed=SEED,mse=round(mse,5),mae=round(mae,5),minutes=round((time.time()-t0)/60,2))
-    json.dump(res,open(f'res_{DATA}_H{H}_{ARM}_s{SEED}.json','w'),indent=1)
+    json.dump(res,open(f"res_{'smoke_' if SMOKE else ''}{DATA}_H{H}_{ARM}_s{SEED}.json",'w'),indent=1)
     print(json.dumps(res),flush=True); sys.exit(0)
 
 # ---------- 深度模型 (紧凑iTransformer) ----------
 import torch, torch.nn as nn
 torch.manual_seed(SEED); np.random.seed(SEED)
 DEV='cuda' if torch.cuda.is_available() else 'cpu'
+if SMOKE: DEV='cpu'
 class iT(nn.Module):
     def __init__(self,C,D=512,EL=2,FF=512,DO=0.1):
         super().__init__()
@@ -64,59 +73,125 @@ class iT(nn.Module):
         return self.head(t).permute(0,2,1)
 model=iT(C).to(DEV)
 ela=None
-if ARM=='ela':
+if ARM=='ela' and not ELA_TIED:
     ela=nn.Linear(SEQ*C,C*H,bias=True).to(DEV)
     nn.init.zeros_(ela.weight); nn.init.zeros_(ela.bias)
     for p in ela.parameters(): p.requires_grad_(False)
+# 通道共享锚buffers: W(S,C,H) 每通道独立96→H线性, 共享输入特征 → Gram=96×96与C无关; requires_grad=False不入优化器
+ela_w=ela_b=ela_xm=None
+if ARM=='ela' and ELA_TIED:
+    ela_w=torch.zeros(SEQ,C,H,device=DEV); ela_b=torch.zeros(H,C,device=DEV); ela_xm=torch.zeros(SEQ,device=DEV)
 ela_gate=None
 if ARM=='ela' and ELA_GATE:
     ela_gate=nn.Parameter(torch.zeros(1,device=DEV))
 opt=torch.optim.Adam(model.parameters(),lr=LR)
 if ela_gate is not None: opt=torch.optim.Adam([{'params':model.parameters()},{'params':[ela_gate],'weight_decay':0.0}],lr=LR)
 msef=nn.MSELoss()
-Xg=torch.from_numpy(Xntr).to(DEV); Yg=torch.from_numpy(Yntr.reshape(len(Yntr),H*C)).to(DEV)
-VX=torch.from_numpy(Xnva).to(DEV); VY=torch.from_numpy(Ynva).to(DEV)
-TX=torch.from_numpy(Xnte).to(DEV); TY=torch.from_numpy(Ynte).to(DEV)
+def load_xy(r1,r2,cap=0,dev=DEV):
+    # 按集合构建→z标准化→上dev→即释放CPU副本(峰值内存减半); Y存(n,H,C)
+    X,Y=windows(r1,r2,cap)
+    n=len(X)
+    Xg=torch.from_numpy(gz(X)).to(dev); del X
+    Yg=torch.from_numpy(gz(Y)).to(dev).view(n,H,C); del Y
+    return Xg,Yg,n
+Xg,Yg,ntr=load_xy(b1[0],b2[0],CAPT)
+VX,VY,nva=load_xy(b1[1],b2[1],CAPV,'cpu')
+TX,TY,nte=load_xy(b1[2],b2[2],CAPV,'cpu')
+del raw
+print(f'train/val/test={ntr}/{nva}/{nte}',flush=True)
 def _pred(xb):
     o=model(xb)
     if ela is not None:
         a=ela(xb.reshape(len(xb),-1)).view(-1,H,C)
         o=o+(ela_gate*a if ela_gate is not None else a)
+    elif ela_w is not None:
+        Fc=xb-ela_xm[None,:,None]
+        a=torch.einsum('bsc,sch->bhc',Fc,ela_w)+ela_b  # (B,S,C)x(S,C,H)->(B,H,C) 对齐模型输出
+        o=o+(ela_gate*a if ela_gate is not None else a)
     return o
 def evalset(Xn,Yn):
     model.eval(); out=[]
     with torch.no_grad():
-        for k in range(0,len(Xn),2048): out.append(_pred(Xn[k:k+2048]))
-    pr=torch.cat(out)
+        for k in range(0,len(Xn),2048):
+            xb=Xn[k:k+2048]
+            if xb.device.type!=DEV: xb=xb.to(DEV)
+            out.append(_pred(xb))
+    pr=torch.cat(out).cpu()
     return float(((pr-Yn)**2).mean()), float((pr-Yn).abs().mean())
+def anchor_solve_tied():
+    # 通道共享闭式重解: 置零锚→深度base→残差T(N,H,C)→G=Σ_{n,c}fc fᵀ(S×S, 特征=每通道自身窗), Bm=Σ_{n,c}fc⊗Tc(S,H·C) chunk累积
+    # 求解 W=(G+αI)⁻¹Bm → ela_w(S,C,H)每通道独立96→H映射, ela_b[c,:]=Tm_c; fp32 GPU累积 + 96×96 CPU fp64小解
+    ela_w.zero_(); ela_b.zero_()
+    model.eval(); N=len(Xg)
+    tm=torch.zeros(H,C,device=DEV); xm=torch.zeros(SEQ,device=DEV)
+    with torch.no_grad():
+        for k in range(0,N,2048):
+            xb=Xg[k:k+2048]; base=model(xb)
+            T=Yg[k:k+2048]-base
+            tm+=T.sum(0); xm+=xb.sum(0).mean(1)
+    tm/=N; xm/=N  # tm (H,C): 每通道残差均值
+    G=torch.zeros(SEQ,SEQ,device=DEV); Bm=torch.zeros(SEQ,H*C,device=DEV)
+    with torch.no_grad():
+        for k in range(0,N,2048):
+            xb=Xg[k:k+2048]; base=model(xb)
+            Tc=Yg[k:k+2048]-base-tm
+            Fc=xb-xm[None,:,None]  # 每通道自身窗中心化: (n,S,C)
+            G+=torch.einsum('nsc,ndc->sd',Fc,Fc)  # 对 n,c 双收缩
+            Bm+=torch.einsum('nsc,nhc->shc',Fc,Tc).reshape(SEQ,H*C)  # h-major: 索引=h*C+c
+    Gd=G.double().cpu().numpy(); Bd=Bm.double().cpu().numpy()
+    Wt=np.linalg.solve(Gd+ALPHA*np.eye(SEQ), Bd)  # (S, H*C)
+    with torch.no_grad():
+        ela_w.copy_(torch.from_numpy(np.ascontiguousarray(Wt.reshape(SEQ,H,C).transpose(0,2,1)).astype(np.float32)).to(DEV))
+        ela_b.copy_(tm)  # (H,C) 直接对齐锚输出 (B,H,C)
+        ela_xm.copy_(xm)
+
 def anchor_solve():
+    if ELA_TIED: return anchor_solve_tied()
     # 闭式重解: 置零锚→深度base→对残差岭回归(α=1中心化, float64)
     W0=ela.weight.data.clone(); b0=ela.bias.data.clone()
     ela.weight.data.zero_(); ela.bias.data.zero_()
     model.eval(); base=[]
     with torch.no_grad():
-        for k in range(0,len(Xg),2048): base.append(model(Xg[k:k+2048]).reshape(len(Xg[k:k+2048]),-1))
-    base=torch.cat(base).double().cpu().numpy()
+        for k in range(0,len(Xg),2048): base.append(model(Xg[k:k+2048]))
+    base=torch.cat(base)  # (n,H,C) GPU
     ela.weight.data.copy_(W0); ela.bias.data.copy_(b0)
-    T=Yg.double().cpu().numpy()-base
-    F=Xg.reshape(len(Xg),-1).double().cpu().numpy()
+    T=(Yg-base).cpu().numpy().astype(np.float64).reshape(len(Yg),-1)
+    F=Xg.reshape(len(Xg),-1).cpu().numpy().astype(np.float64)
     Fm=F.mean(0); Tm=T.mean(0); Fc=F-Fm; Tc=T-Tm
     Wt=np.linalg.solve(Fc.T@Fc+ALPHA*np.eye(Fc.shape[1]), Fc.T@Tc)
     with torch.no_grad():
         ela.weight.copy_(torch.from_numpy(Wt.T.astype(np.float32)).to(DEV))
         ela.bias.copy_(torch.from_numpy((Tm - Fm@Wt).astype(np.float32)).to(DEV))
+def anchor_only_te():
+    # t=0 锚单独评测 = 通道共享(或全展平)闭式线性参照, 白送RLinear基线行
+    model.eval(); out=[]
+    with torch.no_grad():
+        for k in range(0,len(TX),2048):
+            xb=TX[k:k+2048]
+            if xb.device.type!=DEV: xb=xb.to(DEV)
+            if ELA_TIED:
+                a=torch.einsum('bsc,sch->bhc',xb-ela_xm[None,:,None],ela_w)+ela_b
+            else:
+                a=ela(xb.reshape(len(xb),-1)).view(-1,H,C)
+            out.append(a)
+    pr=torch.cat(out).cpu()
+    return float(((pr-TY)**2).mean()), float((pr-TY).abs().mean())
 best=1e9; bad=0
-if ARM=='ela': anchor_solve()  # ★t=0闭式初始化: 起点=最强线性+未训练深度
+if ARM=='ela':
+    print('anchor t=0 solving...',flush=True)
+    anchor_solve()  # ★t=0闭式初始化: 起点=最强线性+未训练深度
+    A0M,A0E=anchor_only_te(); print(f'anchor-only test mse {A0M:.5f} mae {A0E:.5f} (闭式线性参照)',flush=True)
+    print('anchor t=0 ok',flush=True)
 for ep in range(EPMAX):
     model.train()
     perm=torch.randperm(len(Xg),generator=torch.Generator().manual_seed(SEED*1000+ep)).to(DEV)
     tot=0.0
     for k in range(0,len(Xg),BS):
         idx=perm[k:k+BS]
-        loss=msef(_pred(Xg[idx]),Yg[idx].view(-1,H,C))
+        loss=msef(_pred(Xg[idx]),Yg[idx])
         opt.zero_grad(); loss.backward(); opt.step()
         tot+=float(loss)*len(idx)
-    if ARM=='ela' and not ELA_FREEZE: anchor_solve()
+    if ARM=='ela' and not ELA_FREEZE and (ep+1)%ELA_EVERY==0: anchor_solve()
     vm,_=evalset(VX,VY)
     mark=''
     if vm<best: best=vm; bad=0; torch.save(model.state_dict(),f'ckpt_tmp_{ARM}_{DATA}_{H}_{SEED}.pt'); mark=' ★'
@@ -130,5 +205,8 @@ te_mse,te_mae=evalset(TX,TY)
 os.remove(f'ckpt_tmp_{ARM}_{DATA}_{H}_{SEED}.pt')
 res=dict(data=DATA,H=H,arm=ARM,seed=SEED,mse=round(te_mse,5),mae=round(te_mae,5),val_mse=round(best,5),minutes=round((time.time()-t0)/60,2))
 if ela_gate is not None: res['gate']=round(float(ela_gate),4)
-json.dump(res,open(f'res_{DATA}_H{H}_{ARM}_s{SEED}.json','w'),indent=1)
+if ARM=='ela': res['anchor0_mse']=round(A0M,5)
+if ELA_TIED: res['tied']=1
+if ELA_EVERY>1: res['every']=ELA_EVERY
+json.dump(res,open(f"res_{'smoke_' if SMOKE else ''}{DATA}_H{H}_{ARM}_s{SEED}.json",'w'),indent=1)
 print(json.dumps(res),flush=True)

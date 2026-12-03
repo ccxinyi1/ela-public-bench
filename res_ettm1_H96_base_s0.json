@@ -1,0 +1,10 @@
+{
+ "data": "ettm1",
+ "H": 96,
+ "arm": "base",
+ "seed": 0,
+ "mse": 0.34421,
+ "mae": 0.3877,
+ "val_mse": 0.41229,
+ "minutes": 0.37
+}

@@ -1,0 +1,11 @@
+{
+ "data": "weather",
+ "H": 192,
+ "arm": "ela",
+ "seed": 1,
+ "mse": 0.22421,
+ "mae": 0.29567,
+ "val_mse": 0.46047,
+ "minutes": 2.6,
+ "gate": 0.5998
+}

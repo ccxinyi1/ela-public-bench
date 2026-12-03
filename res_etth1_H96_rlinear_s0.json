@@ -1,0 +1,9 @@
+{
+ "data": "etth1",
+ "H": 96,
+ "arm": "rlinear",
+ "seed": 0,
+ "mse": 0.42681,
+ "mae": 0.42383,
+ "minutes": 0.01
+}
