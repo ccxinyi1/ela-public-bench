@@ -38,7 +38,8 @@ gmu_d=raw[:num_train].mean(axis=0); gsd_d=raw[:num_train].std(axis=0)+1e-8
 def gz(A): return ((A-gmu_d)/gsd_d).astype(np.float32)
 CAPT=400 if SMOKE else 0; CAPV=200 if SMOKE else 0
 if SMOKE: EPMAX=2; PAT=10**9
-print(f'{DATA} C={C} H={H} ARM={ARM} seed={SEED} BS={BS}{" SMOKE" if SMOKE else ""}{" TIED" if ELA_TIED else ""}',flush=True)
+ARMTAG = 'ela_frz' if (ARM=='ela' and ELA_FREEZE) else ARM  # 冻结锚臂独立命名, 不覆盖交替臂结果
+print(f'{DATA} C={C} H={H} ARM={ARMTAG} seed={SEED} BS={BS}{" SMOKE" if SMOKE else ""}{" TIED" if ELA_TIED else ""}',flush=True)
 if ARM=='rlinear' and not SMOKE and SEQ*C>12000: raise SystemExit(f'rlinear Gram {SEQ*C}^2 不可解 — 大C用ELA_TIED臂')
 
 # ---------- RLinear参照臂: 纯闭式线性 ----------
@@ -52,7 +53,7 @@ if ARM=='rlinear':
     pr=((gz(Xe).reshape(len(Xe),-1).astype(np.float64)-Fm)@Wt+Tm).reshape(len(Xe),H,C).astype(np.float32)
     mse=float(((pr-Yne)**2).mean()); mae=float(np.abs(pr-Yne).mean())
     res=dict(data=DATA,H=H,arm=ARM,seed=SEED,mse=round(mse,5),mae=round(mae,5),minutes=round((time.time()-t0)/60,2))
-    json.dump(res,open(f"res_{'smoke_' if SMOKE else ''}{DATA}_H{H}_{ARM}_s{SEED}.json",'w'),indent=1)
+    json.dump(res,open(f"res_{'smoke_' if SMOKE else ''}{DATA}_H{H}_{ARMTAG}_s{SEED}.json",'w'),indent=1)
     print(json.dumps(res),flush=True); sys.exit(0)
 
 # ---------- 深度模型 (紧凑iTransformer) ----------
@@ -203,10 +204,10 @@ for ep in range(EPMAX):
 model.load_state_dict(torch.load(f'ckpt_tmp_{ARM}_{DATA}_{H}_{SEED}.pt'))
 te_mse,te_mae=evalset(TX,TY)
 os.remove(f'ckpt_tmp_{ARM}_{DATA}_{H}_{SEED}.pt')
-res=dict(data=DATA,H=H,arm=ARM,seed=SEED,mse=round(te_mse,5),mae=round(te_mae,5),val_mse=round(best,5),minutes=round((time.time()-t0)/60,2))
+res=dict(data=DATA,H=H,arm=ARMTAG,seed=SEED,mse=round(te_mse,5),mae=round(te_mae,5),val_mse=round(best,5),minutes=round((time.time()-t0)/60,2))
 if ela_gate is not None: res['gate']=round(float(ela_gate),4)
 if ARM=='ela': res['anchor0_mse']=round(A0M,5)
 if ELA_TIED: res['tied']=1
 if ELA_EVERY>1: res['every']=ELA_EVERY
-json.dump(res,open(f"res_{'smoke_' if SMOKE else ''}{DATA}_H{H}_{ARM}_s{SEED}.json",'w'),indent=1)
+json.dump(res,open(f"res_{'smoke_' if SMOKE else ''}{DATA}_H{H}_{ARMTAG}_s{SEED}.json",'w'),indent=1)
 print(json.dumps(res),flush=True)

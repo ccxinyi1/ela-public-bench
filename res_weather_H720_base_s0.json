@@ -1,0 +1,10 @@
+{
+ "data": "weather",
+ "H": 720,
+ "arm": "base",
+ "seed": 0,
+ "mse": 0.36318,
+ "mae": 0.38982,
+ "val_mse": 0.70578,
+ "minutes": 2.7
+}
