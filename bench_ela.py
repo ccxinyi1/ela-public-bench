@@ -13,6 +13,7 @@ ELA_GATE=os.environ.get('ELA_GATE')=='1'
 ELA_TIED=os.environ.get('ELA_TIED')=='1'  # 通道共享锚: W(S,C,H)每通道独立线性映射, 闭式解规模与C无关
 ELA_EVERY=int(os.environ.get('ELA_EVERY','1'))  # 每N个epoch重解一次(ECL大矩阵省时)
 SMOKE=os.environ.get('SMOKE')=='1'  # CPU冒烟: 400窗2epoch
+REARF=float(os.environ.get('REARF','0.2'))  # elarv后窗哨兵占比(时间尾段)
 SEQ=96; D=512; EL=2; LR=1e-3; BS=int(os.environ.get('BS','256')); EPMAX=100; PAT=10; ALPHA=float(os.environ.get('ELA_ALPHA','1.0'))
 np.random.seed(SEED); t0=time.time()
 
@@ -73,8 +74,9 @@ class iT(nn.Module):
         t=self.enc(t)
         return self.head(t).permute(0,2,1)
 model=iT(C).to(DEV)
+ELARV = (ARM=='elarv')  # 后窗验证门: 基座训练→锚仅前段闭式拟合→后20%窗哨兵比较锚vs深度→硬门, 治盲门
 ela=None
-if ARM=='ela' and not ELA_TIED:
+if ARM in ('ela','elarv') and not ELA_TIED:
     ela=nn.Linear(SEQ*C,C*H,bias=True).to(DEV)
     nn.init.zeros_(ela.weight); nn.init.zeros_(ela.bias)
     for p in ela.parameters(): p.requires_grad_(False)
@@ -85,8 +87,10 @@ if ARM=='ela' and ELA_TIED:
 ela_gate=None
 if ARM=='ela' and ELA_GATE:
     ela_gate=nn.Parameter(torch.zeros(1,device=DEV))
+if ELARV:
+    ela_gate=nn.Parameter(torch.zeros(1,device=DEV))  # 后窗哨兵定值, 不入优化器
 opt=torch.optim.Adam(model.parameters(),lr=LR)
-if ela_gate is not None: opt=torch.optim.Adam([{'params':model.parameters()},{'params':[ela_gate],'weight_decay':0.0}],lr=LR)
+if ARM=='ela' and ela_gate is not None: opt=torch.optim.Adam([{'params':model.parameters()},{'params':[ela_gate],'weight_decay':0.0}],lr=LR)
 msef=nn.MSELoss()
 def load_xy(r1,r2,cap=0,dev=DEV):
     # 按集合构建→z标准化→上dev→即释放CPU副本(峰值内存减半); Y存(n,H,C)
@@ -183,6 +187,29 @@ def anchor_only_te():
             out.append(a)
     pr=torch.cat(out).cpu()
     return float(((pr-TY)**2).mean()), float((pr-TY).abs().mean())
+def fit_anchor_front(nf):
+    # 锚仅在前nf个训练窗上闭式拟合(中心化岭回归α=1, float64) — 后窗留给哨兵, 防锚自己吃掉哨兵信号
+    model.eval(); base=[]
+    with torch.no_grad():
+        for k in range(0,nf,2048): base.append(model(dev(Xg[k:min(k+2048,nf)])))
+    base=torch.cat(base).to(Yg.device)
+    T=(Yg[:nf]-base).cpu().numpy().astype(np.float64).reshape(nf,-1)
+    F=Xg[:nf].reshape(nf,-1).cpu().numpy().astype(np.float64)
+    Fm=F.mean(0); Tm=T.mean(0); Fc=F-Fm; Tc=T-Tm
+    Wt=np.linalg.solve(Fc.T@Fc+ALPHA*np.eye(Fc.shape[1]), Fc.T@Tc)
+    with torch.no_grad():
+        ela.weight.copy_(torch.from_numpy(Wt.T.astype(np.float32)).to(DEV))
+        ela.bias.copy_(torch.from_numpy((Tm - Fm@Wt).astype(np.float32)).to(DEV))
+def block_mse(Xn,Yn,use_anchor):
+    # 指定块上: 深度单独(use_anchor=0) 或 深度+锚(use_anchor=1) 的MSE
+    model.eval(); out=[]
+    with torch.no_grad():
+        for k in range(0,len(Xn),2048):
+            xb=dev(Xn[k:k+2048]); o=model(xb)
+            if use_anchor and ela is not None: o=o+ela(xb.reshape(len(xb),-1)).view(-1,H,C)
+            out.append(o)
+    pr=torch.cat(out).cpu()
+    return float(((pr-Yn.cpu())**2).mean())
 best=1e9; bad=0
 if ARM=='ela':
     print('anchor t=0 solving...',flush=True)
@@ -209,11 +236,29 @@ for ep in range(EPMAX):
     if (ep+1)%25==0:
         for g in opt.param_groups: g['lr']*=0.5
 model.load_state_dict(torch.load(f'ckpt_tmp_{ARM}_{DATA}_{H}_{SEED}.pt'))
-te_mse,te_mae=evalset(TX,TY)
+RV={}
+if ELARV:
+    # 后窗验证门: 锚仅前(1-REARF)段拟合 → 后REARF段哨兵比较锚vs深度 → 硬门+软门双记录
+    nf=int(len(Xg)*(1-REARF)); nr=len(Xg)-nf
+    fit_anchor_front(nf)
+    rb=block_mse(Xg[nf:],Yg[nf:],0); ra=block_mse(Xg[nf:],Yg[nf:],1)
+    g=1.0 if ra<rb else 0.0
+    gs=max(0.0,min(1.0,1.0-ra/rb)) if rb>1e-12 else 0.0
+    with torch.no_grad(): ela_gate.fill_(g)
+    te_mse,te_mae=evalset(TX,TY)
+    with torch.no_grad(): ela_gate.fill_(gs)
+    te_mse_soft,_=evalset(TX,TY)
+    with torch.no_grad(): ela_gate.fill_(g)
+    A0M,A0E=anchor_only_te()
+    RV=dict(rear_base=round(rb,5),rear_anchor=round(ra,5),gate_soft=round(gs,4),mse_soft=round(te_mse_soft,5),rear_frac=REARF,rear_n=nr)
+    print(f'rear sentinel: base {rb:.5f} vs anchor {ra:.5f} -> hard gate {g} soft {gs:.3f} | test {te_mse:.5f} (soft {te_mse_soft:.5f})',flush=True)
+else:
+    te_mse,te_mae=evalset(TX,TY)
 os.remove(f'ckpt_tmp_{ARM}_{DATA}_{H}_{SEED}.pt')
 res=dict(data=DATA,H=H,arm=ARMTAG,seed=SEED,mse=round(te_mse,5),mae=round(te_mae,5),val_mse=round(best,5),minutes=round((time.time()-t0)/60,2))
 if ela_gate is not None: res['gate']=round(float(ela_gate),4)
-if ARM=='ela': res['anchor0_mse']=round(A0M,5)
+if ARM in ('ela','elarv'): res['anchor0_mse']=round(A0M,5)
+res.update(RV)
 if ELA_TIED: res['tied']=1
 if ELA_EVERY>1: res['every']=ELA_EVERY
 json.dump(res,open(f"res_{'smoke_' if SMOKE else ''}{DATA}_H{H}_{ARMTAG}_s{SEED}.json",'w'),indent=1)
