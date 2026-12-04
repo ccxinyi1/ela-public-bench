@@ -59,6 +59,7 @@ if ARM=='rlinear':
 
 # ---------- 深度模型 (紧凑iTransformer) ----------
 import torch, torch.nn as nn
+if hasattr(torch.backends,'mha'): torch.backends.mha.set_fastpath_enabled(False)  # 融合fastpath单次分配3.76GB(321tok)在共享8GB卡上OOM, SDPA常规核小一个量级
 torch.manual_seed(SEED); np.random.seed(SEED)
 DEV='cuda' if torch.cuda.is_available() else 'cpu'
 if SMOKE: DEV='cpu'
@@ -76,7 +77,7 @@ class iT(nn.Module):
 model=iT(C).to(DEV)
 ELARV = (ARM=='elarv')  # 后窗验证门: 基座训练→锚仅前段闭式拟合→后20%窗哨兵比较锚vs深度→硬门, 治盲门
 ela=None
-if ARM in ('ela','elarv') and not ELA_TIED:
+if ARM in ('ela','elarv','rver') and not ELA_TIED:
     ela=nn.Linear(SEQ*C,C*H,bias=True).to(DEV)
     nn.init.zeros_(ela.weight); nn.init.zeros_(ela.bias)
     for p in ela.parameters(): p.requires_grad_(False)
@@ -87,8 +88,8 @@ if ARM=='ela' and ELA_TIED:
 ela_gate=None
 if ARM=='ela' and ELA_GATE:
     ela_gate=nn.Parameter(torch.zeros(1,device=DEV))
-if ELARV:
-    ela_gate=nn.Parameter(torch.zeros(1,device=DEV))  # 后窗哨兵定值, 不入优化器
+if ELARV or ARM=='rver':
+    ela_gate=nn.Parameter(torch.zeros(1,device=DEV))  # rver: 恒0保持_pred纯深度(专家指标显式计算); elarv: 后窗哨兵定值; 均不入优化器
 opt=torch.optim.Adam(model.parameters(),lr=LR)
 if ARM=='ela' and ela_gate is not None: opt=torch.optim.Adam([{'params':model.parameters()},{'params':[ela_gate],'weight_decay':0.0}],lr=LR)
 msef=nn.MSELoss()
@@ -108,8 +109,15 @@ except RuntimeError as ex:
     Xg,Yg,ntr=load_xy(b1[0],b2[0],CAPT,'cpu')
 VX,VY,nva=load_xy(b1[1],b2[1],CAPV,'cpu')
 TX,TY,nte=load_xy(b1[2],b2[2],CAPV,'cpu')
+PH_MEANS=None
+if ARM=='rver':
+    # 昼相位气候专家表(weather 10-min采样, P=144): train段每通道z值按 row%144 的均值(须在del raw前)
+    assert DATA=='weather', 'rver目前面向weather(P=144)'
+    ztr=(raw[:num_train]-gmu_d)/gsd_d
+    PH_MEANS=np.stack([ztr[np.arange(num_train)%144==p].mean(0) for p in range(144)]).astype(np.float32)
 del raw
 print(f'train/val/test={ntr}/{nva}/{nte}',flush=True)
+
 def _pred(xb):
     o=model(xb)
     if ela is not None:
@@ -200,13 +208,14 @@ def fit_anchor_front(nf):
     with torch.no_grad():
         ela.weight.copy_(torch.from_numpy(Wt.T.astype(np.float32)).to(DEV))
         ela.bias.copy_(torch.from_numpy((Tm - Fm@Wt).astype(np.float32)).to(DEV))
-def block_mse(Xn,Yn,use_anchor):
-    # 指定块上: 深度单独(use_anchor=0) 或 深度+锚(use_anchor=1) 的MSE
+def block_mse(Xn,Yn,mode):
+    # 指定块上: mode0=深度单独, mode1=深度+锚, mode2=锚单独
     model.eval(); out=[]
     with torch.no_grad():
         for k in range(0,len(Xn),2048):
             xb=dev(Xn[k:k+2048]); o=model(xb)
-            if use_anchor and ela is not None: o=o+ela(xb.reshape(len(xb),-1)).view(-1,H,C)
+            if mode==1 and ela is not None: o=o+ela(xb.reshape(len(xb),-1)).view(-1,H,C)
+            elif mode==2 and ela is not None: o=ela(xb.reshape(len(xb),-1)).view(-1,H,C)
             out.append(o)
     pr=torch.cat(out).cpu()
     return float(((pr-Yn.cpu())**2).mean())
@@ -252,12 +261,34 @@ if ELARV:
     A0M,A0E=anchor_only_te()
     RV=dict(rear_base=round(rb,5),rear_anchor=round(ra,5),gate_soft=round(gs,4),mse_soft=round(te_mse_soft,5),rear_frac=REARF,rear_n=nr)
     print(f'rear sentinel: base {rb:.5f} vs anchor {ra:.5f} -> hard gate {g} soft {gs:.3f} | test {te_mse:.5f} (soft {te_mse_soft:.5f})',flush=True)
+elif ARM=='rver':
+    # 后窗路由专家行: {deep, 闭式线性(仅前段拟合), persist(末值), clim(昼相位均值)} 后窗argmin → 胜者部署
+    # 副产品: rear选择 vs test真值 对照表 = 哨兵路由准确率的直接量化
+    nf=int(len(Xg)*(1-REARF)); nr=len(Xg)-nf
+    fit_anchor_front(nf)
+    rb=block_mse(Xg[nf:],Yg[nf:],0); ra=block_mse(Xg[nf:],Yg[nf:],2)
+    Ynr_=Yg[nf:].cpu().numpy(); last=Xg[nf:][:,-1,:].cpu().numpy()
+    rp=float(((last[:,None,:]-Ynr_)**2).mean())
+    phr=((nf+np.arange(nr))[:,None]+SEQ+np.arange(H)[None,:])%144
+    rc=float(((PH_MEANS[phr]-Ynr_)**2).mean())
+    rear={'deep':rb,'linear':ra,'persist':rp,'clim':rc}
+    td,tdm=evalset(TX,TY); ta,tam=anchor_only_te(); A0M=ta
+    Yte=TY.cpu().numpy(); lastt=TX[:,-1,:].cpu().numpy()
+    tep=float(((lastt[:,None,:]-Yte)**2).mean()); teap=float(np.abs(lastt[:,None,:]-Yte).mean())
+    pht=((b1[2]+np.arange(len(TX)))[:,None]+SEQ+np.arange(H)[None,:])%144
+    tec=float(((PH_MEANS[pht]-Yte)**2).mean()); teac=float(np.abs(PH_MEANS[pht]-Yte).mean())
+    te_all={'deep':td,'linear':ta,'persist':tep,'clim':tec}
+    mae_all={'deep':tdm,'linear':tam,'persist':teap,'clim':teac}
+    bestc=min(rear,key=rear.get)
+    te_mse=te_all[bestc]; te_mae=mae_all[bestc]
+    RV=dict(rear={k:round(v,5) for k,v in rear.items()},routed=bestc,test_all={k:round(v,5) for k,v in te_all.items()})
+    print(f'RVER rear={RV["rear"]} -> route {bestc}; test_all={RV["test_all"]}',flush=True)
 else:
     te_mse,te_mae=evalset(TX,TY)
 os.remove(f'ckpt_tmp_{ARM}_{DATA}_{H}_{SEED}.pt')
 res=dict(data=DATA,H=H,arm=ARMTAG,seed=SEED,mse=round(te_mse,5),mae=round(te_mae,5),val_mse=round(best,5),minutes=round((time.time()-t0)/60,2))
 if ela_gate is not None: res['gate']=round(float(ela_gate),4)
-if ARM in ('ela','elarv'): res['anchor0_mse']=round(A0M,5)
+if ARM in ('ela','elarv','rver'): res['anchor0_mse']=round(A0M,5)
 res.update(RV)
 if ELA_TIED: res['tied']=1
 if ELA_EVERY>1: res['every']=ELA_EVERY

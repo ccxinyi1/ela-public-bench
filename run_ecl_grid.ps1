@@ -20,11 +20,11 @@ foreach ($H in 96,192,336,720) { foreach ($s in 0,1,2) { foreach ($a in 'base','
         $ok=$false
         for ($i=0; $i -lt 72; $i++) {
             $free=[long](nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits)
-            if ($free -ge 1500) { $ok=$true; break }
+            if ($free -ge 2500) { $ok=$true; break }
             Start-Sleep 300
         }
         if (-not $ok) { Write-Host "VRAM wait timeout H=$H s=$s t=$try"; continue }
-        $env:DATA='ecl'; $env:H=[string]$H; $env:SEED=[string]$s; $env:BS='128'
+        $env:DATA='ecl'; $env:H=[string]$H; $env:SEED=[string]$s; $env:BS='64'
         $env:ARM=$a
         if ($a -eq 'ela') { $env:ELA_TIED='1'; $env:ELA_GATE='1'; $env:ELA_EVERY='2'; $env:ELA_FREEZE='0' } else { $env:ELA_TIED='0'; $env:ELA_GATE='0'; $env:ELA_EVERY='1'; $env:ELA_FREEZE='0' }
         Write-Host "=== ecl $a H=$H s=$s try=$try $(Get-Date -Format HH:mm:ss) ==="
