@@ -4,3 +4,4 @@
 ckpt_tmp_*
 res_smoke_*
 __pycache__/
+log_*.txt

@@ -95,7 +95,13 @@ def load_xy(r1,r2,cap=0,dev=DEV):
     Xg=torch.from_numpy(gz(X)).to(dev); del X
     Yg=torch.from_numpy(gz(Y)).to(dev).view(n,H,C); del Y
     return Xg,Yg,n
-Xg,Yg,ntr=load_xy(b1[0],b2[0],CAPT)
+def dev(t): return t if t.device.type==DEV else t.to(DEV)
+try:
+    Xg,Yg,ntr=load_xy(b1[0],b2[0],CAPT)
+except RuntimeError as ex:
+    if 'CUDA' not in str(ex) and 'cuda' not in str(ex): raise
+    print('VRAM不足: 训练集驻留CPU按批搬运(数学不变)',flush=True)
+    Xg,Yg,ntr=load_xy(b1[0],b2[0],CAPT,'cpu')
 VX,VY,nva=load_xy(b1[1],b2[1],CAPV,'cpu')
 TX,TY,nte=load_xy(b1[2],b2[2],CAPV,'cpu')
 del raw
@@ -127,15 +133,15 @@ def anchor_solve_tied():
     tm=torch.zeros(H,C,device=DEV); xm=torch.zeros(SEQ,device=DEV)
     with torch.no_grad():
         for k in range(0,N,2048):
-            xb=Xg[k:k+2048]; base=model(xb)
-            T=Yg[k:k+2048]-base
+            xb=dev(Xg[k:k+2048]); base=model(xb)
+            T=dev(Yg[k:k+2048])-base
             tm+=T.sum(0); xm+=xb.sum(0).mean(1)
     tm/=N; xm/=N  # tm (H,C): 每通道残差均值
     G=torch.zeros(SEQ,SEQ,device=DEV); Bm=torch.zeros(SEQ,H*C,device=DEV)
     with torch.no_grad():
         for k in range(0,N,2048):
-            xb=Xg[k:k+2048]; base=model(xb)
-            Tc=Yg[k:k+2048]-base-tm
+            xb=dev(Xg[k:k+2048]); base=model(xb)
+            Tc=dev(Yg[k:k+2048])-base-tm
             Fc=xb-xm[None,:,None]  # 每通道自身窗中心化: (n,S,C)
             G+=torch.einsum('nsc,ndc->sd',Fc,Fc)  # 对 n,c 双收缩
             Bm+=torch.einsum('nsc,nhc->shc',Fc,Tc).reshape(SEQ,H*C)  # h-major: 索引=h*C+c
@@ -153,8 +159,8 @@ def anchor_solve():
     ela.weight.data.zero_(); ela.bias.data.zero_()
     model.eval(); base=[]
     with torch.no_grad():
-        for k in range(0,len(Xg),2048): base.append(model(Xg[k:k+2048]))
-    base=torch.cat(base)  # (n,H,C) GPU
+        for k in range(0,len(Xg),2048): base.append(model(dev(Xg[k:k+2048])))
+    base=torch.cat(base).to(Yg.device)  # (n,H,C) 与Yg同域
     ela.weight.data.copy_(W0); ela.bias.data.copy_(b0)
     T=(Yg-base).cpu().numpy().astype(np.float64).reshape(len(Yg),-1)
     F=Xg.reshape(len(Xg),-1).cpu().numpy().astype(np.float64)
@@ -185,11 +191,12 @@ if ARM=='ela':
     print('anchor t=0 ok',flush=True)
 for ep in range(EPMAX):
     model.train()
-    perm=torch.randperm(len(Xg),generator=torch.Generator().manual_seed(SEED*1000+ep)).to(DEV)
+    perm=torch.randperm(len(Xg),generator=torch.Generator().manual_seed(SEED*1000+ep))
     tot=0.0
     for k in range(0,len(Xg),BS):
-        idx=perm[k:k+BS]
-        loss=msef(_pred(Xg[idx]),Yg[idx])
+        idx=perm[k:k+BS].to(Xg.device)
+        xb=dev(Xg[idx]); yb=dev(Yg[idx])
+        loss=msef(_pred(xb),yb)
         opt.zero_grad(); loss.backward(); opt.step()
         tot+=float(loss)*len(idx)
     if ARM=='ela' and not ELA_FREEZE and (ep+1)%ELA_EVERY==0: anchor_solve()
